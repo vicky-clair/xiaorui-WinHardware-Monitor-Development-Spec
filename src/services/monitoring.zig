@@ -315,7 +315,52 @@ pub const MonitoringService = struct {
             var ds = DiskRuntimeState{ .device = dev };
             ds.temp_desc = nvme_smart.readStorageTemperature(dev.drive_index);
 
-            if (dev.support.isUnsupported()) {
+            if (dev.support == .unsupported_raid) {
+                // 常见于 Dell/HP/Lenovo 开启 Intel RST "RAID On" 模式的独立单盘：
+                // 安全尝试只读 ATA / SMART_RCV_DRIVE_DATA / SAT / 公开 CSMI 透传；若为真硬件 RAID 无法直读则仍诚实标“未知”
+                var mod_buf: [160]u8 = undefined;
+                const model_s = dev.modelDisplay(&mod_buf);
+                ds.ata = ata_smart.readRaidPassthroughSmart(
+                    dev.drive_index,
+                    dev.serial_raw[0..dev.serial_raw_len],
+                    model_s,
+                    allow_wake,
+                );
+                if (ds.ata.status == .ok) {
+                    self.mutex.lock();
+                    const existing_bl = self.findBaselineLocked(dev.stable_id);
+                    const bl = existing_bl orelse blk: {
+                        const fresh = health_rules.DiskBaseline.captureFromAta(&ds.ata);
+                        self.upsertBaselineLocked(dev.stable_id, fresh);
+                        break :blk fresh;
+                    };
+                    const thr = self.rule_thresholds;
+                    self.mutex.unlock();
+
+                    ds.baseline = bl;
+                    ds.assessment = health_rules.evaluateAta(&ds.ata, &ds.baseline, thr);
+                } else {
+                    // 若 ATA/CSMI 均未命中，再零权限只读探测一次 NVMe（兼容部分 Intel RST/VMD 下的 NVMe 单盘）
+                    const nv_try = nvme_smart.readNvmeSmart(dev.drive_index);
+                    if (nv_try.status == .ok) {
+                        ds.nvme = nv_try;
+                        self.mutex.lock();
+                        const existing_bl = self.findBaselineLocked(dev.stable_id);
+                        const bl = existing_bl orelse blk: {
+                            const fresh = health_rules.DiskBaseline.captureFromNvme(&ds.nvme);
+                            self.upsertBaselineLocked(dev.stable_id, fresh);
+                            break :blk fresh;
+                        };
+                        const thr = self.rule_thresholds;
+                        self.mutex.unlock();
+
+                        ds.baseline = bl;
+                        ds.assessment = health_rules.evaluateNvme(&ds.nvme, &ds.baseline, thr);
+                    } else {
+                        ds.assessment = .{ .overall = .unknown };
+                    }
+                }
+            } else if (dev.support.isUnsupported()) {
                 ds.assessment = .{ .overall = .unknown };
             } else if (dev.support == .nvme_native) {
                 ds.nvme = nvme_smart.readNvmeSmart(dev.drive_index);

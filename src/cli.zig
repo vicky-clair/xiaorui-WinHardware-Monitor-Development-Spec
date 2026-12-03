@@ -189,6 +189,56 @@ pub fn runCli(allocator: std.mem.Allocator, opts: CliOptions) !void {
                     d.drive_index, model, cap_gb, d.bus_type.name(), d.stable_id.slice(), ad.status.labelZh(), ad.error_code,
                 });
             }
+        } else if (d.support == .unsupported_raid) {
+            // 对 Intel RST / RAID 控制器下的磁盘安全尝试只读透传（读不到仍诚实标“未知”）
+            const ad = ata_smart.readRaidPassthroughSmart(d.drive_index, d.serial_raw[0..d.serial_raw_len], model, false);
+            if (ad.status == .ok) {
+                const bl = health_rules.DiskBaseline.captureFromAta(&ad);
+                const ass = health_rules.evaluateAta(&ad, &bl, thr);
+                try w.print("  Disk {d}: {s} ({d:.1} GB, {s}-Passthrough, ID={s}) | {s}={s} | {s}={?d}°C | Attrs={d} | POH={?d}h\n", .{
+                    d.drive_index,
+                    model,
+                    cap_gb,
+                    d.bus_type.name(),
+                    d.stable_id.slice(),
+                    i18n.trSlice("健康", "Health", "健康"),
+                    ass.overall.labelZh(),
+                    i18n.trSlice("温度", "Temp", "温度"),
+                    ad.temperatureCelsius(),
+                    ad.attr_count,
+                    ad.powerOnHours(),
+                });
+            } else {
+                const nv = nvme_smart.readNvmeSmart(d.drive_index);
+                if (nv.status == .ok) {
+                    const bl = health_rules.DiskBaseline.captureFromNvme(&nv);
+                    const ass = health_rules.evaluateNvme(&nv, &bl, thr);
+                    try w.print("  Disk {d}: {s} ({d:.1} GB, {s}-NVMe, ID={s}) | {s}={s} | {s}={?d}°C | {s}={d}% | POH={d}h\n", .{
+                        d.drive_index,
+                        model,
+                        cap_gb,
+                        d.bus_type.name(),
+                        d.stable_id.slice(),
+                        i18n.trSlice("健康", "Health", "健康"),
+                        ass.overall.labelZh(),
+                        i18n.trSlice("温度", "Temp", "温度"),
+                        nv.composite_temp_c,
+                        i18n.trSlice("磨损", "Used", "消耗"),
+                        nv.percentage_used,
+                        nv.power_on_hours,
+                    });
+                } else {
+                    try w.print("  Disk {d}: {s} ({d:.1} GB, {s}) | {s}={s} ({s})\n", .{
+                        d.drive_index,
+                        model,
+                        cap_gb,
+                        d.bus_type.name(),
+                        i18n.trSlice("健康", "Health", "健康"),
+                        i18n.trSlice("未知", "Unknown", "不明"),
+                        if (ad.status == .access_denied) ad.status.labelZh() else d.support.labelZh(),
+                    });
+                }
+            }
         } else {
             try w.print("  Disk {d}: {s} ({d:.1} GB, {s}) | {s}={s} ({s})\n", .{
                 d.drive_index,

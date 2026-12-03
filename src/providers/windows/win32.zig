@@ -51,8 +51,10 @@ pub const IOCTL_STORAGE_QUERY_PROPERTY: DWORD = 0x002D1400;
 pub const IOCTL_DISK_GET_LENGTH_INFO: DWORD = 0x0007405C;
 pub const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: DWORD = 0x000700A0;
 pub const IOCTL_ATA_PASS_THROUGH: DWORD = 0x0004D02C;
+pub const IOCTL_SCSI_MINIPORT: DWORD = 0x0004D008;
 pub const IOCTL_SCSI_PASS_THROUGH: DWORD = 0x0004D004;
 pub const IOCTL_SCSI_PASS_THROUGH_DIRECT: DWORD = 0x0004D014;
+pub const SMART_SEND_DRIVE_COMMAND: DWORD = 0x0007C084;
 pub const SMART_RCV_DRIVE_DATA: DWORD = 0x0007C088;
 
 pub const SCSI_IOCTL_DATA_OUT: BYTE = 0;
@@ -334,6 +336,122 @@ pub const ATA_PASS_THROUGH_EX = extern struct {
     DataBufferOffset: usize,
     PreviousTaskFile: [8]BYTE,
     CurrentTaskFile: [8]BYTE,
+};
+
+/// Windows ntdddisk.h 经典只读 SMART 接口结构（#pragma pack(push, 1)），
+/// 广泛兼容老旧 SATA 与 Intel RST `RAID On` 单盘驱动。
+pub const IDEREGS = extern struct {
+    bFeaturesReg: BYTE align(1) = 0,
+    bSectorCountReg: BYTE align(1) = 0,
+    bSectorNumberReg: BYTE align(1) = 0,
+    bCylLowReg: BYTE align(1) = 0,
+    bCylHighReg: BYTE align(1) = 0,
+    bDriveHeadReg: BYTE align(1) = 0,
+    bCommandReg: BYTE align(1) = 0,
+    bReserved: BYTE align(1) = 0,
+};
+
+pub const SENDCMDINPARAMS = extern struct {
+    cBufferSize: DWORD align(1) = 0,
+    irDriveRegs: IDEREGS align(1) = .{},
+    bDriveNumber: BYTE align(1) = 0,
+    bReserved: [3]BYTE align(1) = .{ 0, 0, 0 },
+    dwReserved: [4]DWORD align(1) = .{ 0, 0, 0, 0 },
+    bBuffer: [1]BYTE align(1) = .{0},
+};
+
+pub const DRIVERSTATUS = extern struct {
+    bDriverError: BYTE align(1) = 0,
+    bIDEStatus: BYTE align(1) = 0,
+    bReserved: [2]BYTE align(1) = .{ 0, 0 },
+    dwReserved: [2]DWORD align(1) = .{ 0, 0 },
+};
+
+pub const SENDCMDOUTPARAMS_512 = extern struct {
+    cBufferSize: DWORD align(1) = 0,
+    DriverStatus: DRIVERSTATUS align(1) = .{},
+    bBuffer: [512]BYTE align(1) = std.mem.zeroes([512]BYTE),
+};
+
+/// 公开行业标准 CSMI (Common Storage Management Interface v0.81) + SRB_IO_CONTROL（用于 Intel RST 只读透传）
+pub const SRB_IO_CONTROL = extern struct {
+    HeaderLength: ULONG = @sizeOf(SRB_IO_CONTROL),
+    Signature: [8]u8 = std.mem.zeroes([8]u8),
+    Timeout: ULONG = 5,
+    ControlCode: ULONG = 0,
+    ReturnCode: ULONG = 0,
+    Length: ULONG = 0,
+};
+
+pub const CC_CSMI_SAS_GET_PHY_INFO: ULONG = 20;
+pub const CC_CSMI_SAS_STP_PASSTHRU: ULONG = 25;
+pub const CSMI_SAS_STP_READ: u32 = 0x00000001;
+pub const CSMI_SAS_STP_PIO: u32 = 0x00000010;
+pub const CSMI_SAS_STP_UNSPECIFIED: u32 = 0x00000040;
+pub const CSMI_SAS_PROTOCOL_STP: u8 = 0x04;
+pub const CSMI_SAS_PROTOCOL_SATA: u8 = 0x10;
+
+pub const CSMI_SAS_IDENTIFY = extern struct {
+    bDeviceType: u8 align(1) = 0,
+    bRestricted: u8 align(1) = 0,
+    bInitiatorPortProtocol: u8 align(1) = 0,
+    bTargetPortProtocol: u8 align(1) = 0,
+    bRestricted2: [8]u8 align(1) = std.mem.zeroes([8]u8),
+    bSasAddress: [8]u8 align(1) = std.mem.zeroes([8]u8),
+    bPhyIdentifier: u8 align(1) = 0,
+    bSignalClass: u8 align(1) = 0,
+    bReserved: [6]u8 align(1) = std.mem.zeroes([6]u8),
+};
+
+pub const CSMI_SAS_PHY_ENTITY = extern struct {
+    Identify: CSMI_SAS_IDENTIFY align(1) = .{},
+    bPortIdentifier: u8 align(1) = 0,
+    bNegotiatedLinkRate: u8 align(1) = 0,
+    bMinimumLinkRate: u8 align(1) = 0,
+    bMaximumLinkRate: u8 align(1) = 0,
+    bPhyChangeCount: u8 align(1) = 0,
+    bAutoDiscover: u8 align(1) = 0,
+    bPhyFeatures: u8 align(1) = 0,
+    bReserved: u8 align(1) = 0,
+    Attached: CSMI_SAS_IDENTIFY align(1) = .{},
+};
+
+pub const CSMI_SAS_PHY_INFO = extern struct {
+    bNumberOfPhys: u8 align(1) = 0,
+    bReserved: [3]u8 align(1) = .{ 0, 0, 0 },
+    Phy: [32]CSMI_SAS_PHY_ENTITY align(1) = [_]CSMI_SAS_PHY_ENTITY{.{}} ** 32,
+};
+
+pub const CSMI_SAS_PHY_INFO_BUFFER = extern struct {
+    IoctlHeader: SRB_IO_CONTROL align(1) = .{},
+    Information: CSMI_SAS_PHY_INFO align(1) = .{},
+};
+
+pub const CSMI_SAS_STP_PASSTHRU = extern struct {
+    bPhyIdentifier: u8 align(1) = 0,
+    bPortIdentifier: u8 align(1) = 0,
+    bConnectionRate: u8 align(1) = 0,
+    bReserved: u8 align(1) = 0,
+    bDestinationSASAddress: [8]u8 align(1) = std.mem.zeroes([8]u8),
+    bReserved2: [4]u8 align(1) = std.mem.zeroes([4]u8),
+    bCommandFIS: [20]u8 align(1) = std.mem.zeroes([20]u8),
+    uFlags: u32 align(1) = 0,
+    uDataLength: u32 align(1) = 0,
+};
+
+pub const CSMI_SAS_STP_PASSTHRU_STATUS = extern struct {
+    bConnectionStatus: u8 align(1) = 0,
+    bReserved: [3]u8 align(1) = .{ 0, 0, 0 },
+    bStatusFIS: [20]u8 align(1) = std.mem.zeroes([20]u8),
+    uSCR: [16]u32 align(1) = std.mem.zeroes([16]u32),
+    uDataBytes: u32 align(1) = 0,
+};
+
+pub const CSMI_SAS_STP_PASSTHRU_BUFFER_512 = extern struct {
+    IoctlHeader: SRB_IO_CONTROL align(1) = .{},
+    Parameters: CSMI_SAS_STP_PASSTHRU align(1) = .{},
+    Status: CSMI_SAS_STP_PASSTHRU_STATUS align(1) = .{},
+    bDataBuffer: [512]u8 align(1) = std.mem.zeroes([512]u8),
 };
 
 // D3DKMT structs (d3dkmthk.h, Windows SDK 10.0.26100.0)
@@ -947,6 +1065,26 @@ comptime {
     std.debug.assert(@sizeOf(SYSTEM_POWER_STATUS) == 12);
     std.debug.assert(@offsetOf(SYSTEM_POWER_STATUS, "BatteryLifePercent") == 2);
     std.debug.assert(@sizeOf(DISPLAY_DEVICEW) == 840);
+
+    // SMART_RCV_DRIVE_DATA (ntdddisk.h pack(1)) 与 CSMI v0.81 (Intel RST 只读透传) 布局校验
+    std.debug.assert(@sizeOf(IDEREGS) == 8);
+    std.debug.assert(@sizeOf(SENDCMDINPARAMS) == 33);
+    std.debug.assert(@offsetOf(SENDCMDINPARAMS, "irDriveRegs") == 4);
+    std.debug.assert(@offsetOf(SENDCMDINPARAMS, "bDriveNumber") == 12);
+    std.debug.assert(@sizeOf(DRIVERSTATUS) == 12);
+    std.debug.assert(@sizeOf(SENDCMDOUTPARAMS_512) == 528);
+    std.debug.assert(@offsetOf(SENDCMDOUTPARAMS_512, "bBuffer") == 16);
+
+    std.debug.assert(@sizeOf(SRB_IO_CONTROL) == 28);
+    std.debug.assert(@sizeOf(CSMI_SAS_IDENTIFY) == 28);
+    std.debug.assert(@sizeOf(CSMI_SAS_PHY_ENTITY) == 64);
+    std.debug.assert(@offsetOf(CSMI_SAS_PHY_ENTITY, "Attached") == 36);
+    std.debug.assert(@sizeOf(CSMI_SAS_PHY_INFO) == 2052);
+    std.debug.assert(@sizeOf(CSMI_SAS_PHY_INFO_BUFFER) == 2080);
+    std.debug.assert(@sizeOf(CSMI_SAS_STP_PASSTHRU) == 44);
+    std.debug.assert(@sizeOf(CSMI_SAS_STP_PASSTHRU_STATUS) == 92);
+    std.debug.assert(@sizeOf(CSMI_SAS_STP_PASSTHRU_BUFFER_512) == 676);
+    std.debug.assert(@offsetOf(CSMI_SAS_STP_PASSTHRU_BUFFER_512, "bDataBuffer") == 164);
 }
 
 test "Win32 comptime struct layouts and NVMe health parser helpers" {

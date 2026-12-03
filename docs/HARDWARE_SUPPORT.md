@@ -49,6 +49,6 @@
 - **笔记本真实电池放电、充电功率与循环状态**实机验证
 - **Windows 管理员权限下原生 SATA HDD / SATA SSD 与支持标准 T10 SAT 的 USB 硬盘盒**与 `smartctl` 逐项比对（Linux 物理机已完成 SATA + USB SAT 实盘验证）
 - **ATA / SAT `CHECK POWER MODE (0xE5)`** 对处于深度休眠（Standby）机械硬盘的防唤醒实测
-- **Intel RST / VMD、硬件 RAID 与 Storage Spaces** 实机验证（代码已按规范识别并归类为“未知”并说明原因）
+- **Intel RST / VMD（`RAID On` 单盘只读透传：`IOCTL_ATA_PASS_THROUGH` / `SMART_RCV_DRIVE_DATA` / 公开 CSMI）与硬件 RAID / Storage Spaces**：已完成协议结构体 `comptime` 校验、序列号防串盘匹配与单元测试（模拟/单元测试通过，尚待开启 Intel RST `RAID On` 的实机如 Dell Precision M6700 复测；无法透传的硬件 RAID 与 Storage Spaces 仍严格归类为“未知”）
 - **Windows 管理员权限下 `WinHardwareMonitor.LhmHelper.exe` 配合 PawnIO 驱动**读取真实 CPU 封装温度与主板 Super I/O 传感器的跨机验证
 - **24–72 小时连续稳定性**与长期内存/句柄曲线验证

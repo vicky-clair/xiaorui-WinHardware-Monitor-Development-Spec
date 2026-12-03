@@ -249,11 +249,387 @@ pub fn readAtaSmartWithMode(drive_index: u32, allow_wake_standby: bool, prefer_s
     } else {
         const ata_res = readSmartViaAta(handle, allow_wake_standby);
         if (ata_res.status == .ok or ata_res.status == .device_standby) return ata_res;
+        // 老旧 SATA / Intel RST 单盘驱动常原生支持微软经典只读 SMART_RCV_DRIVE_DATA (0x0007C088)
+        const legacy_res = readSmartViaLegacyIoctl(handle, drive_index, allow_wake_standby);
+        if (legacy_res.status == .ok or legacy_res.status == .device_standby) return legacy_res;
         // SATA 走 StorPort / SCSI miniport 时尝试标准 T10 SAT 回退
         const sat_res = readSmartViaSat(handle, allow_wake_standby);
         if (sat_res.status == .ok or sat_res.status == .device_standby) return sat_res;
         return ata_res;
     }
+}
+
+/// 针对 Windows 下 BusType == RAID（常见于 Dell/HP/Lenovo 默认开启 Intel RST "RAID On" 模式的独立单盘）的安全只读透传链：
+/// 依次尝试：1) 标准 IOCTL_ATA_PASS_THROUGH → 2) 经典 SMART_RCV_DRIVE_DATA → 3) 标准 T10 SAT → 4) 行业公开只读 Intel RST CSMI (ScsiN:)；
+/// 全程严格只读 + 0xE5 休眠防唤醒 + 序列号/型号强匹配防串盘；若为不支持透传的硬件 RAID 阵列则返回 .unsupported（诚实标“未知”）。
+pub fn readRaidPassthroughSmart(
+    drive_index: u32,
+    expected_serial: []const u8,
+    expected_model: []const u8,
+    allow_wake_standby: bool,
+) AtaSmartData {
+    if (builtin.os.tag != .windows) {
+        return .{ .status = .unsupported, .collected_utc_ms = std.time.milliTimestamp() };
+    }
+
+    // 路径 1~3：先通过 PhysicalDriveN 尝试标准只读 ATA / SMART_RCV_DRIVE_DATA / SAT
+    const direct = readAtaSmartWithMode(drive_index, allow_wake_standby, false);
+    if (direct.status == .ok or direct.status == .device_standby) {
+        return direct;
+    }
+
+    // 路径 4：通过 \\.\Scsi0:..\\.\Scsi7: 发送行业公开只读 CSMI (CC_CSMI_SAS_GET_PHY_INFO + CC_CSMI_SAS_STP_PASSTHRU)
+    // 先发 IDENTIFY (0xEC) 核对序列号/型号匹配本盘后再读 SMART，绝不串盘、绝不写入
+    const csmi = readSmartViaCsmi(expected_serial, expected_model, allow_wake_standby);
+    if (csmi.status == .ok or csmi.status == .device_standby) {
+        return csmi;
+    }
+
+    // 若普通用户权限不足（err=5），如实返回 .access_denied 引导用户以管理员重启
+    if (direct.status == .access_denied or csmi.status == .access_denied) {
+        return .{
+            .status = .access_denied,
+            .error_code = 5,
+            .collected_utc_ms = std.time.milliTimestamp(),
+        };
+    }
+
+    return .{
+        .status = .unsupported,
+        .error_code = direct.error_code orelse csmi.error_code,
+        .collected_utc_ms = std.time.milliTimestamp(),
+    };
+}
+
+/// 通过微软经典只读 IOCTL SMART_RCV_DRIVE_DATA (0x0007C088) 读取 ATA SMART 页（兼容老旧 SATA 与 Intel RST iaStor 驱动）
+fn readSmartViaLegacyIoctl(handle: win32.HANDLE, drive_index: u32, allow_wake_standby: bool) AtaSmartData {
+    if (!allow_wake_standby) {
+        if (checkAtaPowerMode(handle) == .standby_or_sleep) {
+            return .{
+                .status = .device_standby,
+                .collected_utc_ms = std.time.milliTimestamp(),
+            };
+        }
+    }
+
+    var data_page: [512]u8 = std.mem.zeroes([512]u8);
+    const read_err = legacySmartReadPage(handle, drive_index, 0xD0, &data_page);
+    if (read_err != 0) {
+        return .{
+            .status = if (read_err == 1 or read_err == 50) .unsupported else .transient_error,
+            .error_code = read_err,
+            .collected_utc_ms = std.time.milliTimestamp(),
+        };
+    }
+
+    var thr_page: [512]u8 = std.mem.zeroes([512]u8);
+    const has_thr = (legacySmartReadPage(handle, drive_index, 0xD1, &thr_page) == 0);
+    var parsed = parseAtaSmartPages(&data_page, if (has_thr) &thr_page else null);
+    if (parsed.attr_count == 0) {
+        return .{
+            .status = .unsupported,
+            .error_code = 50,
+            .collected_utc_ms = std.time.milliTimestamp(),
+        };
+    }
+
+    // 通过经典 SMART_SEND_DRIVE_COMMAND (0x0007C084) 检查 SMART RETURN STATUS (0xDA)
+    var in_st = win32.SENDCMDINPARAMS{
+        .cBufferSize = 0,
+        .bDriveNumber = @intCast(drive_index & 0xFF),
+        .irDriveRegs = .{
+            .bFeaturesReg = 0xDA,
+            .bCylLowReg = 0x4F,
+            .bCylHighReg = 0xC2,
+            .bDriveHeadReg = 0xA0,
+            .bCommandReg = 0xB0,
+        },
+    };
+    var out_st: [32]u8 = std.mem.zeroes([32]u8);
+    var ret_st: win32.DWORD = 0;
+    if (win32.DeviceIoControl(
+        handle,
+        win32.SMART_SEND_DRIVE_COMMAND,
+        &in_st,
+        @sizeOf(win32.SENDCMDINPARAMS) - 1,
+        &out_st,
+        out_st.len,
+        &ret_st,
+        null,
+    ) != 0 and ret_st >= 21) {
+        parsed.smart_status_checked = true;
+        // 输出缓冲区 offset 16 为 IDEREGS 返回值：bCylLowReg=offset 19, bCylHighReg=offset 20
+        parsed.smart_status_failed = (out_st[19] == 0xF4 and out_st[20] == 0x2C);
+    }
+
+    return parsed;
+}
+
+fn legacySmartReadPage(handle: win32.HANDLE, drive_index: u32, feature: u8, out_512: *[512]u8) win32.DWORD {
+    var in_params = win32.SENDCMDINPARAMS{
+        .cBufferSize = 512,
+        .bDriveNumber = @intCast(drive_index & 0xFF),
+        .irDriveRegs = .{
+            .bFeaturesReg = feature,
+            .bSectorCountReg = 1,
+            .bSectorNumberReg = 1,
+            .bCylLowReg = 0x4F,
+            .bCylHighReg = 0xC2,
+            .bDriveHeadReg = 0xA0,
+            .bCommandReg = 0xB0,
+        },
+    };
+    var out_params = win32.SENDCMDOUTPARAMS_512{};
+    var ret: win32.DWORD = 0;
+    if (win32.DeviceIoControl(
+        handle,
+        win32.SMART_RCV_DRIVE_DATA,
+        &in_params,
+        @sizeOf(win32.SENDCMDINPARAMS) - 1,
+        &out_params,
+        @sizeOf(win32.SENDCMDOUTPARAMS_512),
+        &ret,
+        null,
+    ) == 0) {
+        return win32.GetLastError();
+    }
+    if (out_params.DriverStatus.bDriverError != 0) {
+        return 50;
+    }
+    @memcpy(out_512, &out_params.bBuffer);
+    return 0;
+}
+
+/// 构造标准 SATA Host-to-Device Register FIS (Type 0x27, 20 字节)，供公开 CSMI STP 透传使用
+pub fn buildH2dRegisterFis(feature: u8, sector_count: u8, lba_mid: u8, lba_high: u8, command: u8) [20]u8 {
+    var fis: [20]u8 = std.mem.zeroes([20]u8);
+    fis[0] = 0x27; // Register H2D FIS
+    fis[1] = 0x80; // C=1 (Command register update)
+    fis[2] = command;
+    fis[3] = feature;
+    fis[4] = 0x00; // LBA Low
+    fis[5] = lba_mid;
+    fis[6] = lba_high;
+    fis[7] = 0xA0; // Device
+    fis[12] = sector_count;
+    return fis;
+}
+
+/// 解码 ATA IDENTIFY (0xEC) 512 字节页中的字节交换 ASCII 字段（每 16 位字高字节在前）
+pub fn decodeAtaWordString(identify_512: *const [512]u8, word_start: usize, word_count: usize, out: []u8) []const u8 {
+    const byte_start = word_start * 2;
+    const byte_len = word_count * 2;
+    if (byte_start + byte_len > 512) return "";
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i + 1 < byte_len and n + 1 < out.len) : (i += 2) {
+        out[n] = identify_512[byte_start + i + 1];
+        out[n + 1] = identify_512[byte_start + i];
+        n += 2;
+    }
+    return std.mem.trim(u8, out[0..n], " \t\r\n\x00");
+}
+
+/// 比较 CSMI IDENTIFY 得到的序列号/型号与目标 PhysicalDrive 是否属于同一块物理硬盘（忽略空白与大小写）
+pub fn matchesDiskIdentity(
+    id_serial: []const u8,
+    id_model: []const u8,
+    expected_serial: []const u8,
+    expected_model: []const u8,
+) bool {
+    const exp_sn = std.mem.trim(u8, expected_serial, " \t\r\n\x00");
+    const got_sn = std.mem.trim(u8, id_serial, " \t\r\n\x00");
+    if (exp_sn.len >= 4 and got_sn.len >= 4) {
+        if (std.ascii.eqlIgnoreCase(exp_sn, got_sn)) return true;
+        // 兼容部分驱动对序列号做空格或字节序裁剪，允许后缀/包含精确匹配（至少 6 字符）
+        if (exp_sn.len >= 6 and std.ascii.indexOfIgnoreCase(got_sn, exp_sn) != null) return true;
+        if (got_sn.len >= 6 and std.ascii.indexOfIgnoreCase(exp_sn, got_sn) != null) return true;
+        return false;
+    }
+    const exp_m = std.mem.trim(u8, expected_model, " \t\r\n\x00");
+    const got_m = std.mem.trim(u8, id_model, " \t\r\n\x00");
+    if (exp_m.len >= 4 and got_m.len >= 4) {
+        return std.ascii.indexOfIgnoreCase(got_m, exp_m) != null or std.ascii.indexOfIgnoreCase(exp_m, got_m) != null;
+    }
+    return false;
+}
+
+/// 通过行业公开只读 CSMI 协议枚举 \\.\Scsi0:..\\.\Scsi7: 控制器 PHY，定位匹配本盘的 SATA PHY 并读取 SMART
+fn readSmartViaCsmi(expected_serial: []const u8, expected_model: []const u8, allow_wake_standby: bool) AtaSmartData {
+    var saw_access_denied = false;
+    var scsi_idx: u32 = 0;
+    while (scsi_idx < 8) : (scsi_idx += 1) {
+        var path_utf8: [32]u8 = undefined;
+        const path_slice = std.fmt.bufPrint(&path_utf8, "\\\\.\\Scsi{d}:", .{scsi_idx}) catch continue;
+        var path_w: [33]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&path_w, path_slice) catch continue;
+        path_w[wlen] = 0;
+
+        const h = win32.CreateFileW(
+            @ptrCast(&path_w),
+            win32.GENERIC_READ | win32.GENERIC_WRITE,
+            win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE,
+            null,
+            win32.OPEN_EXISTING,
+            0,
+            null,
+        );
+        if (h == win32.INVALID_HANDLE_VALUE) {
+            if (win32.GetLastError() == 5) saw_access_denied = true;
+            continue;
+        }
+        defer _ = win32.CloseHandle(h);
+
+        var phy_buf = win32.CSMI_SAS_PHY_INFO_BUFFER{};
+        phy_buf.IoctlHeader.HeaderLength = @sizeOf(win32.SRB_IO_CONTROL);
+        @memcpy(&phy_buf.IoctlHeader.Signature, "CSMISAS\x00");
+        phy_buf.IoctlHeader.Timeout = 5;
+        phy_buf.IoctlHeader.ControlCode = win32.CC_CSMI_SAS_GET_PHY_INFO;
+        phy_buf.IoctlHeader.Length = @sizeOf(win32.CSMI_SAS_PHY_INFO);
+
+        var ret: win32.DWORD = 0;
+        if (win32.DeviceIoControl(
+            h,
+            win32.IOCTL_SCSI_MINIPORT,
+            &phy_buf,
+            @sizeOf(win32.CSMI_SAS_PHY_INFO_BUFFER),
+            &phy_buf,
+            @sizeOf(win32.CSMI_SAS_PHY_INFO_BUFFER),
+            &ret,
+            null,
+        ) == 0) {
+            continue;
+        }
+        if (phy_buf.IoctlHeader.ReturnCode != 0) continue;
+
+        const phy_count = @min(@as(usize, phy_buf.Information.bNumberOfPhys), 32);
+        for (0..phy_count) |pi| {
+            const phy = &phy_buf.Information.Phy[pi];
+            const proto = phy.Attached.bTargetPortProtocol;
+            if ((proto & (win32.CSMI_SAS_PROTOCOL_SATA | win32.CSMI_SAS_PROTOCOL_STP)) == 0) continue;
+
+            // 先发只读 IDENTIFY DEVICE (0xEC) 核对硬盘序列号与型号，杜绝串盘
+            var id_page: [512]u8 = std.mem.zeroes([512]u8);
+            if (!csmiStpRead512(h, phy, buildH2dRegisterFis(0x00, 0x00, 0x00, 0x00, 0xEC), &id_page)) continue;
+
+            var sn_buf: [32]u8 = undefined;
+            var mod_buf: [64]u8 = undefined;
+            const got_sn = decodeAtaWordString(&id_page, 10, 10, &sn_buf);
+            const got_mod = decodeAtaWordString(&id_page, 27, 20, &mod_buf);
+            if (!matchesDiskIdentity(got_sn, got_mod, expected_serial, expected_model)) continue;
+
+            // 命中目标盘！若不允许唤醒休眠盘，先发 CHECK POWER MODE (0xE5)
+            if (!allow_wake_standby) {
+                if (csmiCheckPowerMode(h, phy) == .standby_or_sleep) {
+                    return .{
+                        .status = .device_standby,
+                        .collected_utc_ms = std.time.milliTimestamp(),
+                    };
+                }
+            }
+
+            // 读取 512 字节 SMART READ DATA (0xB0 / 0xD0) 与 THRESHOLDS (0xB0 / 0xD1)
+            var data_page: [512]u8 = std.mem.zeroes([512]u8);
+            if (!csmiStpRead512(h, phy, buildH2dRegisterFis(0xD0, 1, 0x4F, 0xC2, 0xB0), &data_page)) continue;
+
+            var thr_page: [512]u8 = std.mem.zeroes([512]u8);
+            const has_thr = csmiStpRead512(h, phy, buildH2dRegisterFis(0xD1, 1, 0x4F, 0xC2, 0xB0), &thr_page);
+            var parsed = parseAtaSmartPages(&data_page, if (has_thr) &thr_page else null);
+            if (parsed.attr_count == 0) continue;
+
+            // 可选查询 SMART RETURN STATUS (0xB0 / 0xDA)
+            var st_fis: [20]u8 = std.mem.zeroes([20]u8);
+            if (csmiStpNonData(h, phy, buildH2dRegisterFis(0xDA, 0, 0x4F, 0xC2, 0xB0), &st_fis)) {
+                parsed.smart_status_checked = true;
+                parsed.smart_status_failed = (st_fis[5] == 0xF4 and st_fis[6] == 0x2C);
+            }
+            return parsed;
+        }
+    }
+
+    return .{
+        .status = if (saw_access_denied) .access_denied else .unsupported,
+        .error_code = if (saw_access_denied) 5 else 50,
+        .collected_utc_ms = std.time.milliTimestamp(),
+    };
+}
+
+fn csmiStpRead512(handle: win32.HANDLE, phy: *const win32.CSMI_SAS_PHY_ENTITY, fis: [20]u8, out_512: *[512]u8) bool {
+    var req = win32.CSMI_SAS_STP_PASSTHRU_BUFFER_512{};
+    req.IoctlHeader.HeaderLength = @sizeOf(win32.SRB_IO_CONTROL);
+    @memcpy(&req.IoctlHeader.Signature, "CSMISAS\x00");
+    req.IoctlHeader.Timeout = 5;
+    req.IoctlHeader.ControlCode = win32.CC_CSMI_SAS_STP_PASSTHRU;
+    req.IoctlHeader.Length = @sizeOf(win32.CSMI_SAS_STP_PASSTHRU_BUFFER_512) - @sizeOf(win32.SRB_IO_CONTROL);
+    req.Parameters.bPhyIdentifier = phy.Identify.bPhyIdentifier;
+    req.Parameters.bPortIdentifier = phy.bPortIdentifier;
+    req.Parameters.bConnectionRate = 0; // Negotiated
+    req.Parameters.bDestinationSASAddress = phy.Attached.bSasAddress;
+    req.Parameters.bCommandFIS = fis;
+    req.Parameters.uFlags = win32.CSMI_SAS_STP_READ | win32.CSMI_SAS_STP_PIO;
+    req.Parameters.uDataLength = 512;
+
+    var ret: win32.DWORD = 0;
+    if (win32.DeviceIoControl(
+        handle,
+        win32.IOCTL_SCSI_MINIPORT,
+        &req,
+        @sizeOf(win32.CSMI_SAS_STP_PASSTHRU_BUFFER_512),
+        &req,
+        @sizeOf(win32.CSMI_SAS_STP_PASSTHRU_BUFFER_512),
+        &ret,
+        null,
+    ) == 0) {
+        return false;
+    }
+    if (req.IoctlHeader.ReturnCode != 0 or req.Status.bConnectionStatus != 0) return false;
+    @memcpy(out_512, &req.bDataBuffer);
+    return true;
+}
+
+fn csmiStpNonData(handle: win32.HANDLE, phy: *const win32.CSMI_SAS_PHY_ENTITY, fis: [20]u8, out_status_fis: *[20]u8) bool {
+    var req = win32.CSMI_SAS_STP_PASSTHRU_BUFFER_512{};
+    req.IoctlHeader.HeaderLength = @sizeOf(win32.SRB_IO_CONTROL);
+    @memcpy(&req.IoctlHeader.Signature, "CSMISAS\x00");
+    req.IoctlHeader.Timeout = 5;
+    req.IoctlHeader.ControlCode = win32.CC_CSMI_SAS_STP_PASSTHRU;
+    req.IoctlHeader.Length = @sizeOf(win32.CSMI_SAS_STP_PASSTHRU_BUFFER_512) - @sizeOf(win32.SRB_IO_CONTROL);
+    req.Parameters.bPhyIdentifier = phy.Identify.bPhyIdentifier;
+    req.Parameters.bPortIdentifier = phy.bPortIdentifier;
+    req.Parameters.bConnectionRate = 0;
+    req.Parameters.bDestinationSASAddress = phy.Attached.bSasAddress;
+    req.Parameters.bCommandFIS = fis;
+    req.Parameters.uFlags = win32.CSMI_SAS_STP_UNSPECIFIED;
+    req.Parameters.uDataLength = 0;
+
+    var ret: win32.DWORD = 0;
+    if (win32.DeviceIoControl(
+        handle,
+        win32.IOCTL_SCSI_MINIPORT,
+        &req,
+        @sizeOf(win32.CSMI_SAS_STP_PASSTHRU_BUFFER_512),
+        &req,
+        @sizeOf(win32.CSMI_SAS_STP_PASSTHRU_BUFFER_512),
+        &ret,
+        null,
+    ) == 0) {
+        return false;
+    }
+    if (req.IoctlHeader.ReturnCode != 0 or req.Status.bConnectionStatus != 0) return false;
+    out_status_fis.* = req.Status.bStatusFIS;
+    return true;
+}
+
+fn csmiCheckPowerMode(handle: win32.HANDLE, phy: *const win32.CSMI_SAS_PHY_ENTITY) PowerMode {
+    var st_fis: [20]u8 = std.mem.zeroes([20]u8);
+    if (!csmiStpNonData(handle, phy, buildH2dRegisterFis(0x00, 0x00, 0x00, 0x00, 0xE5), &st_fis)) {
+        return .unknown;
+    }
+    return switch (st_fis[12]) {
+        0x00, 0x40, 0x41 => .standby_or_sleep,
+        0x80, 0xFF => .active_or_idle,
+        else => .unknown,
+    };
 }
 
 fn readSmartViaAta(handle: win32.HANDLE, allow_wake_standby: bool) AtaSmartData {
@@ -533,4 +909,23 @@ test "parseAtaSmartPages extracts Prefail/Old-age flags, Current/Worst/Threshold
     try std.testing.expectEqual(@as(u8, 0x4F), cdb[10]);
     try std.testing.expectEqual(@as(u8, 0xC2), cdb[12]);
     try std.testing.expectEqual(@as(u8, 0xB0), cdb[14]);
+
+    // CSMI H2D Register FIS & ATA IDENTIFY word-swapped string matching tests
+    const fis = buildH2dRegisterFis(0xD0, 1, 0x4F, 0xC2, 0xB0);
+    try std.testing.expectEqual(@as(u8, 0x27), fis[0]);
+    try std.testing.expectEqual(@as(u8, 0x80), fis[1]);
+    try std.testing.expectEqual(@as(u8, 0xB0), fis[2]);
+    try std.testing.expectEqual(@as(u8, 0xD0), fis[3]);
+    try std.testing.expectEqual(@as(u8, 0x4F), fis[5]);
+    try std.testing.expectEqual(@as(u8, 0xC2), fis[6]);
+    try std.testing.expectEqual(@as(u8, 0x01), fis[12]);
+
+    var id_page: [512]u8 = std.mem.zeroes([512]u8);
+    // Word 10..13: "WG230819" (byte-swapped per ATA spec: 'G','W','3','2','8','0','9','1')
+    const swapped_sn = "GW328091            ";
+    @memcpy(id_page[20..40], swapped_sn);
+    var out_sn: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("WG230819", decodeAtaWordString(&id_page, 10, 10, &out_sn));
+    try std.testing.expect(matchesDiskIdentity("WG230819", "GLOWAY STK1TS3-S7", "WG230819", "GLOWAY STK1TS3-S7"));
+    try std.testing.expect(!matchesDiskIdentity("OTHER999", "OTHER SSD", "WG230819", "GLOWAY STK1TS3-S7"));
 }

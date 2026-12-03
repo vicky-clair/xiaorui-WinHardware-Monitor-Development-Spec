@@ -1115,7 +1115,22 @@ fn renderDisksView(state: *AppState, tel: *const SharedTelemetry) void {
                 widgets.drawStatusPill(st.labelZh(), p.sensorStatusColor(st), s);
                 zgui.dummy(.{ .w = 0, .h = 6.0 * s });
             }
-            if (d.support.isUnsupported()) {
+            if (d.support == .unsupported_raid and st == .access_denied) {
+                zgui.textWrapped("{s} (err={d})", .{
+                    i18n.tr(
+                        "该磁盘位于 RAID / Intel RST 控制器下，尝试只读 SMART 透传需要管理员权限，请点击左侧“以管理员身份重启”后再查看",
+                        "This drive is behind a RAID / Intel RST controller; Administrator privileges are required to attempt read-only SMART passthrough",
+                        "このディスクは RAID / Intel RST コントローラ配下です。読取専用 SMART パススルーを試行するには管理者として再起動してください",
+                    ),
+                    err orelse 5,
+                });
+            } else if (d.support == .unsupported_raid and st == .device_standby) {
+                zgui.textWrapped("{s}", .{i18n.tr(
+                    "该磁盘当前处于休眠/待机状态，已按规范 §2.5.4 跳过 SMART 读取以避免唤醒增加磨损。",
+                    "Drive is currently in standby/sleep; SMART polling skipped per §2.5.4 to avoid waking it.",
+                    "このディスクはスリープ/待機状態のため、摩耗防止のため SMART 取得をスキップしました。",
+                )});
+            } else if (d.support.isUnsupported()) {
                 zgui.textWrapped("{s}: {s}", .{
                     i18n.tr("该设备不支持标准直读 SMART，健康状态标注为“未知”", "Direct SMART read unsupported; health is marked Unknown", "標準 SMART 直読非対応のため健康状態は「不明」と表示します"),
                     d.support.labelZh(),
