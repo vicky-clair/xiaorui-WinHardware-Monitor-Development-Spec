@@ -27,16 +27,38 @@ pub fn renderSidebar(state: *AppState, height: f32) void {
         .h = height,
         .child_flags = .{ .border = true, .always_use_window_padding = true },
     })) {
-        zgui.pushFont(null, 17.5 * s);
-        zgui.textColored(p.text_primary, "WinHardware", .{});
-        zgui.popFont();
-        zgui.pushFont(null, 12.0 * s);
-        zgui.textColored(p.text_muted, "{s}", .{i18n.tr(
-            "硬件温度与磁盘健康监控",
-            "Thermal & Disk Health Monitor",
-            "温度・ディスク健康監視",
-        )});
-        zgui.popFont();
+        if (state.app_icon_tex_id != 0) {
+            const icon_sz = 32.0 * s;
+            const tex_ref = zgui.TextureRef{
+                .tex_data = null,
+                .tex_id = @enumFromInt(@as(u64, state.app_icon_tex_id)),
+            };
+            zgui.image(tex_ref, .{ .w = icon_sz, .h = icon_sz });
+            zgui.sameLine(.{ .spacing = 9.0 * s });
+            zgui.beginGroup();
+            zgui.pushFont(null, 16.5 * s);
+            zgui.textColored(p.text_primary, "WinHardware", .{});
+            zgui.popFont();
+            zgui.pushFont(null, 11.2 * s);
+            zgui.textColored(p.text_muted, "{s}", .{i18n.tr(
+                "硬件温度与磁盘监控",
+                "Thermal & Disk Monitor",
+                "温度・ディスク監視",
+            )});
+            zgui.popFont();
+            zgui.endGroup();
+        } else {
+            zgui.pushFont(null, 17.5 * s);
+            zgui.textColored(p.text_primary, "WinHardware", .{});
+            zgui.popFont();
+            zgui.pushFont(null, 12.0 * s);
+            zgui.textColored(p.text_muted, "{s}", .{i18n.tr(
+                "硬件温度与磁盘健康监控",
+                "Thermal & Disk Health Monitor",
+                "温度・ディスク健康監視",
+            )});
+            zgui.popFont();
+        }
 
         zgui.dummy(.{ .w = 0, .h = 8.0 * s });
         zgui.separator();

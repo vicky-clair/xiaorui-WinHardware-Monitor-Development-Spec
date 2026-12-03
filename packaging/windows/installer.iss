@@ -24,6 +24,9 @@ LicenseFile=..\..\LICENSE
 SetupIconFile=..\..\assets\app_icon.ico
 UninstallDisplayIcon={app}\winhardware-monitor.exe
 WizardStyle=modern
+WizardImageFile=..\..\assets\wizard_banner.bmp
+WizardSmallImageFile=..\..\assets\wizard_small.bmp
+WizardImageStretch=yes
 DisableProgramGroupPage=yes
 
 [Languages]

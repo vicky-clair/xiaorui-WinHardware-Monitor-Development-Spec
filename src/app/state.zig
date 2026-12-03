@@ -176,6 +176,8 @@ pub const AppState = struct {
     request_import_config: bool = false,
     request_ack_alerts: bool = false,
     request_export_diag: bool = false,
+    request_export_html_report: bool = false,
+    app_icon_tex_id: u32 = 0,
 
     // V2: 全传感器统计与主动硬件测试控制
     request_reset_sensor_stats: bool = false,
@@ -213,6 +215,7 @@ pub const AppState = struct {
     db_path: []const u8 = "",
     config_save_msg: [:0]const u8 = "",
     diag_export_msg: [:0]const u8 = "",
+    html_report_msg: [:0]const u8 = "",
     lhm_action_msg: [:0]const u8 = "",
     desktop_notifications: bool = true,
 

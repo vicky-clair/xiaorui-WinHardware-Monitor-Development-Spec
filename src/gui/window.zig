@@ -22,6 +22,7 @@ const benchmarks = @import("../core/benchmarks.zig");
 const ata_smart = @import("../collectors/storage/ata_smart.zig");
 const i18n = @import("../core/i18n.zig");
 const gpu_shader = @import("gpu_shader.zig");
+const app_icon_rgba = @import("app_icon_rgba.zig");
 const repository = @import("../database/repository.zig");
 
 pub const RunOptions = struct {
@@ -65,16 +66,40 @@ fn applyTitlebarTheme(native_hwnd: ?win32.HWND, mode: state_mod.ThemeMode) void 
     }
 }
 
-/// 为主窗口设置任务栏大图标与标题栏小图标（Windows 直接读取 PE 内嵌多分辨率 .ico）
-fn applyWindowIcon(native_hwnd: ?win32.HWND) void {
-    if (builtin.os.tag != .windows) return;
-    if (native_hwnd) |hwnd| {
-        if (win32.loadAppIcon(false)) |big_icon| {
-            _ = win32.SendMessageW(hwnd, win32.WM_SETICON, win32.ICON_BIG, @intCast(@intFromPtr(big_icon)));
+/// 为主窗口设置任务栏大图标与标题栏小图标（Windows 读取 PE 内嵌多分辨率 .ico，Linux 通过 GLFW 写入 RGBA 图标）
+fn applyWindowIcon(window: *zglfw.Window, native_hwnd: ?win32.HWND) void {
+    if (builtin.os.tag == .windows) {
+        if (native_hwnd) |hwnd| {
+            if (win32.loadAppIcon(false)) |big_icon| {
+                _ = win32.SendMessageW(hwnd, win32.WM_SETICON, win32.ICON_BIG, @intCast(@intFromPtr(big_icon)));
+            }
+            if (win32.loadAppIcon(true)) |small_icon| {
+                _ = win32.SendMessageW(hwnd, win32.WM_SETICON, win32.ICON_SMALL, @intCast(@intFromPtr(small_icon)));
+            }
         }
-        if (win32.loadAppIcon(true)) |small_icon| {
-            _ = win32.SendMessageW(hwnd, win32.WM_SETICON, win32.ICON_SMALL, @intCast(@intFromPtr(small_icon)));
-        }
+    } else {
+        const img = zglfw.Image{
+            .width = @intCast(app_icon_rgba.ICON_WIDTH),
+            .height = @intCast(app_icon_rgba.ICON_HEIGHT),
+            .pixels = @constCast(&app_icon_rgba.ICON_RGBA),
+        };
+        window.setIcon(&.{img});
+    }
+}
+
+/// 仅打开本地已生成的 HTML 体检报告文件供用户浏览/打印 PDF（零网络访问，不阻塞 GUI 线程）
+fn openLocalReportFile(allocator: std.mem.Allocator, native_hwnd: ?win32.HWND, full_path: []const u8) void {
+    if (builtin.os.tag == .windows) {
+        const path_w = std.unicode.utf8ToUtf16LeAllocZ(allocator, full_path) catch return;
+        defer allocator.free(path_w);
+        const verb = std.unicode.utf8ToUtf16LeStringLiteral("open");
+        _ = win32.ShellExecuteW(native_hwnd, verb, path_w.ptr, null, null, win32.SW_SHOWNORMAL);
+    } else {
+        var child = std.process.Child.init(&.{ "xdg-open", full_path }, allocator);
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Ignore;
+        child.stderr_behavior = .Ignore;
+        child.spawn() catch {};
     }
 }
 
@@ -202,7 +227,7 @@ pub fn runMainWindow(allocator: std.mem.Allocator, opts: RunOptions) !void {
 
     const native_hwnd: ?win32.HWND = if (builtin.os.tag == .windows) @ptrCast(zglfw.getWin32Window(window)) else null;
     applyTitlebarTheme(native_hwnd, config.theme_mode);
-    applyWindowIcon(native_hwnd);
+    applyWindowIcon(window, native_hwnd);
 
     _ = window.setCursorPosCallback(onCursorPos);
     _ = window.setMouseButtonCallback(onMouseButton);
@@ -217,6 +242,28 @@ pub fn runMainWindow(allocator: std.mem.Allocator, opts: RunOptions) !void {
     try zopengl.loadCoreProfile(zglfw.getProcAddress, gl_win.gl_major, gl_win.gl_minor);
     const gl = zopengl.bindings;
     const gl_supports_33 = (gl_win.gl_major > 3) or (gl_win.gl_major == 3 and gl_win.gl_minor >= 3);
+
+    // 上传内嵌 32x32 品牌图标至 OpenGL 纹理（供侧边栏 Logo 渲染，显存仅 4 KB，退出自动释放）
+    var app_icon_tex: u32 = 0;
+    gl.genTextures(1, &app_icon_tex);
+    if (app_icon_tex != 0) {
+        gl.bindTexture(gl.TEXTURE_2D, app_icon_tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.RGBA8,
+            @intCast(app_icon_rgba.ICON_WIDTH),
+            @intCast(app_icon_rgba.ICON_HEIGHT),
+            0,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            @ptrCast(&app_icon_rgba.ICON_RGBA),
+        );
+        gl.bindTexture(gl.TEXTURE_2D, 0);
+    }
+    defer if (app_icon_tex != 0) gl.deleteTextures(1, &app_icon_tex);
 
     const scale_xy = window.getContentScale();
     const dpi_scale = @max(scale_xy[0], 1.0);
@@ -235,6 +282,7 @@ pub fn runMainWindow(allocator: std.mem.Allocator, opts: RunOptions) !void {
     var state = AppState{
         .is_admin = win32.isElevated(),
         .tray_available = msg_wnd.tray.added,
+        .app_icon_tex_id = app_icon_tex,
         .dpi_scale = dpi_scale,
         .font_source = font_res.loaded_name,
         .last_input_ns = std.time.nanoTimestamp(),
@@ -610,6 +658,36 @@ pub fn runMainWindow(allocator: std.mem.Allocator, opts: RunOptions) !void {
                     }
                 } else |_| {
                     state.diag_export_msg = i18n.tr("生成诊断报告失败", "Failed to build diagnostics report", "診断レポートの生成に失敗しました");
+                }
+            }
+        }
+        if (state.request_export_html_report) {
+            state.request_export_html_report = false;
+            if (!opts.smoke_test) {
+                paths.ensureDirectories();
+                if (diagnostics.buildHtmlHealthReport(allocator, ui_snapshot, state.is_admin, state.is_portable)) |html| {
+                    defer allocator.free(html);
+                    const fname = std.fmt.allocPrint(allocator, "hardware_report_{d}.html", .{std.time.timestamp()}) catch null;
+                    if (fname) |fn_s| {
+                        defer allocator.free(fn_s);
+                        if (std.fs.path.join(allocator, &.{ paths.logs_dir, fn_s })) |full_p| {
+                            defer allocator.free(full_p);
+                            if (std.fs.createFileAbsolute(full_p, .{ .truncate = true })) |f| {
+                                defer f.close();
+                                f.writeAll(html) catch {};
+                                state.html_report_msg = i18n.tr(
+                                    "体检报告已导出至 logs/ 并尝试在浏览器打开（可按 Ctrl+P 另存为 PDF）",
+                                    "Health report exported to logs/ and opened locally (Ctrl+P to save PDF)",
+                                    "診断レポートを logs/ に出力して開きました（Ctrl+P で PDF 保存可）",
+                                );
+                                openLocalReportFile(allocator, native_hwnd, full_p);
+                            } else |_| {
+                                state.html_report_msg = i18n.tr("体检报告导出失败，请检查 logs 目录权限", "HTML report export failed; check logs/ permissions", "診断レポート出力失敗（logs/ の権限を確認）");
+                            }
+                        } else |_| {}
+                    }
+                } else |_| {
+                    state.html_report_msg = i18n.tr("生成体检报告失败", "Failed to generate HTML health report", "診断レポートの生成に失敗しました");
                 }
             }
         }

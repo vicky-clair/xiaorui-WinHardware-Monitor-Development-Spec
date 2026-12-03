@@ -102,9 +102,123 @@ fn renderDashboard(state: *AppState, tel: *const SharedTelemetry) void {
     const avail_h = avail[1];
     const gap = 12.0 * s;
 
+    // 顶部「整机健康状态总览条」（一眼判断整机状态，严格遵守红线 #3：基于真实规则与传感器，绝不虚构健康百分比）
+    const banner_h = 68.0 * s;
+    {
+        var n_ok: usize = 0;
+        var n_caution: usize = 0;
+        var n_warn: usize = 0;
+        var n_crit: usize = 0;
+        var n_unk: usize = 0;
+        for (tel.disk_states[0..tel.disk_count]) |ds| {
+            switch (ds.assessment.overall) {
+                .normal => n_ok += 1,
+                .caution => n_caution += 1,
+                .warning => n_warn += 1,
+                .critical => n_crit += 1,
+                .unknown => n_unk += 1,
+            }
+        }
+        const verdict_col = if (n_crit > 0 or tel.active_alert_count > 0)
+            p.status_critical
+        else if (n_warn > 0 or n_caution > 0)
+            p.status_caution
+        else if (n_ok > 0)
+            p.status_ok
+        else
+            p.accent_blue;
+
+        const verdict_pill = if (n_crit > 0 or tel.active_alert_count > 0)
+            i18n.tr("需立即处理", "Action Required", "要対応")
+        else if (n_warn > 0 or n_caution > 0)
+            i18n.tr("需关注", "Attention", "要注意")
+        else if (n_ok > 0)
+            i18n.tr("整机状态良好", "System Healthy", "システム良好")
+        else
+            i18n.tr("部分受限 / 采集中", "Partial / Scanning", "一部制限 / 計測中");
+
+        var summary_buf: [192]u8 = undefined;
+        const summary_txt = if (state.html_report_msg.len > 0)
+            state.html_report_msg
+        else
+            std.fmt.bufPrintZ(&summary_buf, "{s}: {d} ({s} {d} / {s} {d} / {s} {d})  •  {s}: {d}", .{
+                i18n.trSlice("物理磁盘", "Disks", "ディスク"),
+                tel.disk_count,
+                i18n.trSlice("正常", "OK", "正常"),
+                n_ok,
+                i18n.trSlice("注意/警", "Warn", "注意/警"),
+                n_caution + n_warn + n_crit,
+                i18n.trSlice("未知", "Unk", "不明"),
+                n_unk,
+                i18n.trSlice("活跃告警", "Alerts", "アラート"),
+                tel.active_alert_count,
+            }) catch "";
+
+        zgui.pushStyleColor4f(.{ .idx = .child_bg, .c = p.card_bg });
+        zgui.pushStyleColor4f(.{ .idx = .border, .c = p.card_border });
+        zgui.pushStyleVar1f(.{ .idx = .child_rounding, .v = 10.0 * s });
+        zgui.pushStyleVar2f(.{ .idx = .window_padding, .v = .{ 16.0 * s, 11.0 * s } });
+        const b_open = zgui.beginChild("##dash_health_banner", .{
+            .w = avail_w,
+            .h = banner_h,
+            .child_flags = .{ .border = true, .always_use_window_padding = true },
+            .window_flags = .{ .no_scrollbar = true, .no_scroll_with_mouse = true },
+        });
+        zgui.popStyleVar(.{ .count = 2 });
+        zgui.popStyleColor(.{ .count = 2 });
+
+        if (b_open) {
+            const dl = zgui.getWindowDrawList();
+            const wp = zgui.getWindowPos();
+            dl.addRectFilled(.{
+                .pmin = .{ wp[0], wp[1] + 6.0 * s },
+                .pmax = .{ wp[0] + 4.5 * s, wp[1] + banner_h - 6.0 * s },
+                .col = theme.colorU32(verdict_col),
+                .rounding = 2.5 * s,
+            });
+
+            widgets.drawStatusPill(verdict_pill, verdict_col, s);
+            zgui.sameLine(.{ .spacing = 12.0 * s });
+            zgui.textColored(if (state.html_report_msg.len > 0) p.status_ok else p.text_primary, "{s}", .{summary_txt});
+
+            // 右侧快捷操作按钮：一键导出精美体检报告 (HTML/PDF) + 快捷前往硬件测试
+            const btn_report_w = 184.0 * s;
+            const btn_bench_w = 112.0 * s;
+            const right_total = btn_report_w + btn_bench_w + 8.0 * s;
+            const rem_w = zgui.getContentRegionAvail()[0];
+            if (rem_w > right_total + 16.0 * s) {
+                zgui.sameLine(.{});
+                zgui.setCursorPosX(zgui.getCursorPosX() + rem_w - right_total);
+                zgui.pushStyleColor4f(.{ .idx = .button, .c = p.accent_blue_soft });
+                zgui.pushStyleColor4f(.{ .idx = .button_hovered, .c = p.accent_blue_hover });
+                zgui.pushStyleColor4f(.{ .idx = .text, .c = p.accent_blue });
+                if (zgui.button(i18n.tr("导出体检报告 (HTML/PDF)", "Export Report (HTML/PDF)", "診断レポート (HTML/PDF)"), .{ .w = btn_report_w, .h = 26.0 * s })) {
+                    state.request_export_html_report = true;
+                }
+                zgui.popStyleColor(.{ .count = 3 });
+                zgui.sameLine(.{ .spacing = 8.0 * s });
+                if (zgui.button(i18n.tr("前往硬件测试", "Benchmarks", "負荷テスト"), .{ .w = btn_bench_w, .h = 26.0 * s })) {
+                    state.current_page = .stress_test;
+                }
+            }
+
+            zgui.pushFont(null, 11.5 * s);
+            zgui.textColored(p.text_muted, "{s}", .{i18n.tr(
+                "依据 §2.5.5 21 条注册规则与实测传感器综合判定 · 100% 本地零网络 · 可一键导出脱敏体检报告并打印/另存 PDF",
+                "Rule-based verdict (21 §2.5.5 rules + live sensors) • 100% offline • 1-click printable HTML/PDF report",
+                "21ルールと実測センサーに基づく判定・完全オフライン・ワンクリック HTML/PDF 診断レポート対応",
+            )});
+            zgui.popFont();
+        }
+        zgui.endChild();
+    }
+
+    zgui.dummy(.{ .w = 0, .h = gap });
+
+    const body_h = @max(520.0 * s, avail_h - banner_h - gap);
     const col3_w = @max(220.0 * s, (avail_w - gap * 2.0) / 3.0);
-    const row1_h = @max(248.0 * s, (avail_h - gap) * 0.44);
-    const row2_h = @max(310.0 * s, avail_h - row1_h - gap);
+    const row1_h = @max(230.0 * s, (body_h - gap) * 0.44);
+    const row2_h = @max(278.0 * s, body_h - row1_h - gap);
 
     // Card 1: 内存占用环形仪表
     if (widgets.beginCard(
@@ -2125,12 +2239,24 @@ fn renderSettingsView(state: *AppState, tel: *const SharedTelemetry) void {
         }
 
         zgui.dummy(.{ .w = 0, .h = 10.0 * s });
-        if (zgui.button(i18n.tr("导出脱敏诊断报告", "Export Diagnostics", "診断レポート出力"), .{ .w = 165.0 * s, .h = 30.0 * s })) {
+        zgui.pushStyleColor4f(.{ .idx = .button, .c = p.accent_blue_soft });
+        zgui.pushStyleColor4f(.{ .idx = .button_hovered, .c = p.accent_blue_hover });
+        zgui.pushStyleColor4f(.{ .idx = .text, .c = p.accent_blue });
+        if (zgui.button(i18n.tr("导出体检报告 (HTML/PDF)", "Export Report (HTML/PDF)", "診断レポート (HTML/PDF)"), .{ .w = 192.0 * s, .h = 30.0 * s })) {
+            state.request_export_html_report = true;
+        }
+        zgui.popStyleColor(.{ .count = 3 });
+        zgui.sameLine(.{});
+        if (zgui.button(i18n.tr("导出诊断 (TXT)", "Export TXT", "TXT 出力"), .{ .w = 124.0 * s, .h = 30.0 * s })) {
             state.request_export_diag = true;
         }
         zgui.sameLine(.{});
-        if (zgui.button(i18n.tr("安全退出程序", "Exit Safely", "安全に終了"), .{ .w = 135.0 * s, .h = 30.0 * s })) {
+        if (zgui.button(i18n.tr("安全退出程序", "Exit Safely", "安全に終了"), .{ .w = 112.0 * s, .h = 30.0 * s })) {
             state.should_exit = true;
+        }
+        if (state.html_report_msg.len > 0) {
+            zgui.dummy(.{ .w = 0, .h = 4.0 * s });
+            zgui.textColored(p.status_ok, "{s}", .{state.html_report_msg});
         }
         if (state.diag_export_msg.len > 0) {
             zgui.dummy(.{ .w = 0, .h = 4.0 * s });
